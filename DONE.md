@@ -1,9 +1,10 @@
-# M2: webhook receiver (POST /webhooks/github)
-- Verify X-Hub-Signature-256 (HMAC SHA-256, raw body, constant-time compare) before parsing
-- Bad or missing signature, or no secret configured: 401
-- Signed but malformed JSON or missing fields: 400
-- Only pull_request opened/synchronize/reopened is queued: 202
-- Other events or actions: 200, ignored
-- Repeated X-GitHub-Delivery: 200, not queued again
-- In-memory queue and dedupe for now (no Redis yet)
-- Tests cover every line above; all tests pass
+# M3: database and event log
+- SQL migration in migrations/, safe to run twice
+- deliveries table: unique delivery_id (replaces in-memory dedupe)
+- agent_events table: id, created_at, delivery_id, event_type, payload jsonb
+- agent_events rejects UPDATE, DELETE and TRUNCATE
+- Each accepted webhook writes delivery + event in one transaction
+- Database down: return 503, record nothing
+- Use asyncpg with parameterised queries
+- All M2 behaviour still holds; tests cover each line above
+- README shows the cmd command to apply the migration

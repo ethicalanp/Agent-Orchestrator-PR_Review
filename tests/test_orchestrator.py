@@ -1,17 +1,20 @@
 from __future__ import annotations
 
-import subprocess
-import sys
+import json
 import threading
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from app.demo_review import run_demo
+from app.llm import LLMError
 from app.orchestrator import (
+    DEFAULT_REVIEWER_TIMEOUT_SECONDS,
     Finding,
     LangGraphWorkflowEngine,
     WorkflowEngine,
+    parse_llm_findings,
     select_reviewers,
 )
 
@@ -25,6 +28,51 @@ def _sample_job(delivery_id: str = "d-m4-1") -> dict[str, Any]:
         "pr_number": 42,
         "head_sha": "abc123def456",
     }
+
+
+def _stub_reviewer(agent: str):
+    def _fn(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
+        return [
+            Finding(
+                agent=agent,
+                severity="info",
+                category=agent,
+                file=changed_files[0],
+                line=1,
+                rationale=f"stub finding from {agent}",
+                confidence=0.7,
+            )
+        ]
+
+    return _fn
+
+
+def _stub_reviewers() -> dict[str, Any]:
+    return {
+        name: _stub_reviewer(name)
+        for name in ("docs", "security", "quality", "tests")
+    }
+
+
+class _FakeLLMClient:
+    def __init__(self, responses: dict[str, str | Exception] | None = None) -> None:
+        self.responses = responses or {}
+        self.calls: list[tuple[str, str]] = []
+        self._lock = threading.Lock()
+
+    def complete(self, system_prompt: str, user_prompt: str) -> str:
+        with self._lock:
+            self.calls.append((system_prompt, user_prompt))
+        for key, value in self.responses.items():
+            if key in system_prompt.lower():
+                if isinstance(value, Exception):
+                    raise value
+                return value
+        return json.dumps({"findings": []})
+
+
+def test_default_reviewer_timeout_is_30s() -> None:
+    assert DEFAULT_REVIEWER_TIMEOUT_SECONDS == 30.0
 
 
 @pytest.mark.parametrize(
@@ -80,8 +128,54 @@ def test_finding_validates_required_fields_and_confidence_bounds() -> None:
         )
 
 
+def test_parse_llm_findings_forces_agent_and_drops_files_not_in_diff() -> None:
+    raw = json.dumps(
+        {
+            "findings": [
+                {
+                    "agent": "spoofed-agent",
+                    "severity": "high",
+                    "category": "sql-injection",
+                    "file": "./app/users.py",
+                    "line": 5,
+                    "rationale": "Interpolated SQL query.",
+                    "confidence": 0.95,
+                },
+                {
+                    "agent": "other",
+                    "severity": "low",
+                    "category": "noise",
+                    "file": "app/not_in_diff.py",
+                    "line": 1,
+                    "rationale": "Should be dropped.",
+                    "confidence": 0.5,
+                },
+            ]
+        }
+    )
+    findings = parse_llm_findings(raw, agent="security", changed_files=["app/users.py"])
+    assert len(findings) == 1
+    assert findings[0].agent == "security"
+    assert findings[0].file == "app/users.py"
+
+
+@pytest.mark.parametrize(
+    "bad_raw",
+    [
+        "not json at all",
+        "[]",
+        '{"missing": []}',
+        '{"findings": "nope"}',
+        '{"findings": [{"severity": "high", "category": "x", "file": "a.py", "line": 1, "rationale": "r", "confidence": 1.5}]}',
+    ],
+)
+def test_parse_llm_findings_rejects_invalid_output(bad_raw: str) -> None:
+    with pytest.raises((ValueError, ValidationError)):
+        parse_llm_findings(bad_raw, agent="security", changed_files=["a.py"])
+
+
 def test_engine_runs_selected_reviewers_and_aggregates_findings() -> None:
-    engine: WorkflowEngine = LangGraphWorkflowEngine()
+    engine: WorkflowEngine = LangGraphWorkflowEngine(reviewers=_stub_reviewers())
 
     docs_result = engine.run(_sample_job("d-docs"), ["README.md"])
     assert docs_result.status == "completed"
@@ -108,6 +202,53 @@ def test_engine_runs_selected_reviewers_and_aggregates_findings() -> None:
     assert empty_result.errors == []
 
 
+def test_engine_with_fake_llm_isolates_api_failure_and_never_fakes_findings() -> None:
+    fake_llm = _FakeLLMClient(
+        responses={
+            "security reviewer": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "agent": "wrong",
+                            "severity": "critical",
+                            "category": "sql-injection",
+                            "file": "app/users.py",
+                            "line": 5,
+                            "rationale": "Untrusted email interpolated into SQL.",
+                            "confidence": 0.98,
+                        },
+                        {
+                            "severity": "low",
+                            "category": "hallucinated",
+                            "file": "other.py",
+                            "line": 1,
+                            "rationale": "Not in diff.",
+                            "confidence": 0.4,
+                        },
+                    ]
+                }
+            ),
+            "code quality reviewer": LLMError("Groq API request failed with HTTP 503"),
+            "tests reviewer": "not valid json",
+        }
+    )
+    engine = LangGraphWorkflowEngine(llm_client=fake_llm)
+    result = engine.run(
+        _sample_job("d-llm"),
+        ["app/users.py"],
+        diff="diff --git a/app/users.py b/app/users.py\n+query = f\"SELECT * FROM users WHERE email='{email}'\"",
+    )
+
+    assert result.status == "partial"
+    assert result.selected_reviewers == ["security", "quality", "tests"]
+    assert len(result.findings) == 1
+    assert result.findings[0].agent == "security"
+    assert result.findings[0].file == "app/users.py"
+    error_agents = {e.agent: e.error_type for e in result.errors}
+    assert error_agents == {"quality": "LLMError", "tests": "JSONDecodeError"}
+    assert all("<untrusted_diff>" in user_prompt for _, user_prompt in fake_llm.calls)
+
+
 def test_selected_reviewers_execute_in_parallel() -> None:
     barrier = threading.Barrier(3, timeout=2.0)
 
@@ -131,6 +272,7 @@ def test_selected_reviewers_execute_in_parallel() -> None:
 
     engine = LangGraphWorkflowEngine(
         reviewers={
+            "docs": _stub_reviewer("docs"),
             "security": _barrier_reviewer("security"),
             "quality": _barrier_reviewer("quality"),
             "tests": _barrier_reviewer("tests"),
@@ -146,7 +288,9 @@ def test_reviewer_exception_does_not_stop_others() -> None:
     def _boom(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
         raise RuntimeError("stub failure")
 
-    engine = LangGraphWorkflowEngine(reviewers={"security": _boom})
+    reviewers = _stub_reviewers()
+    reviewers["security"] = _boom
+    engine = LangGraphWorkflowEngine(reviewers=reviewers)
     result = engine.run(_sample_job("d-fail"), ["README.md", "app/main.py"])
 
     assert result.status == "partial"
@@ -164,8 +308,10 @@ def test_reviewer_timeout_does_not_stop_others() -> None:
         release.wait(timeout=5.0)
         return []
 
+    reviewers = _stub_reviewers()
+    reviewers["quality"] = _slow
     engine = LangGraphWorkflowEngine(
-        reviewers={"quality": _slow},
+        reviewers=reviewers,
         timeout_seconds=0.1,
     )
     try:
@@ -194,7 +340,9 @@ def test_invalid_reviewer_output_is_isolated() -> None:
             }
         ]
 
-    engine = LangGraphWorkflowEngine(reviewers={"tests": _bad_finding})
+    reviewers = _stub_reviewers()
+    reviewers["tests"] = _bad_finding
+    engine = LangGraphWorkflowEngine(reviewers=reviewers)
     result = engine.run(_sample_job("d-invalid-out"), ["app/main.py"])
 
     assert result.status == "partial"
@@ -205,7 +353,7 @@ def test_invalid_reviewer_output_is_isolated() -> None:
 
 
 def test_get_state_returns_checkpointed_result_and_isolates_threads() -> None:
-    engine: WorkflowEngine = LangGraphWorkflowEngine()
+    engine: WorkflowEngine = LangGraphWorkflowEngine(reviewers=_stub_reviewers())
     assert engine.get_state("does-not-exist") is None
 
     first = engine.run(_sample_job("thread-a"), ["README.md"], thread_id="thread-a")
@@ -224,7 +372,9 @@ def test_rerun_with_same_thread_id_starts_fresh() -> None:
     def _boom(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
         raise RuntimeError("stub failure")
 
-    engine = LangGraphWorkflowEngine(reviewers={"security": _boom})
+    reviewers = _stub_reviewers()
+    reviewers["security"] = _boom
+    engine = LangGraphWorkflowEngine(reviewers=reviewers)
     first = engine.run(_sample_job("d-rerun"), ["README.md", "app/main.py"], thread_id="same-thread")
     second = engine.run(_sample_job("d-rerun"), ["README.md", "app/main.py"], thread_id="same-thread")
     loaded = engine.get_state("same-thread")
@@ -236,15 +386,42 @@ def test_rerun_with_same_thread_id_starts_fresh() -> None:
     assert loaded == second
 
 
-def test_demo_review_cli_prints_selected_reviewers_and_findings() -> None:
-    proc = subprocess.run(
-        [sys.executable, "-m", "app.demo_review"],
-        capture_output=True,
-        text=True,
-        check=True,
+def test_demo_review_uses_sample_diff_with_fake_llm() -> None:
+    fake_llm = _FakeLLMClient(
+        responses={
+            "security reviewer": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "severity": "high",
+                            "category": "sql-injection",
+                            "file": "app/users.py",
+                            "line": 5,
+                            "rationale": "SQL injection via f-string.",
+                            "confidence": 0.96,
+                        }
+                    ]
+                }
+            ),
+            "tests reviewer": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "severity": "medium",
+                            "category": "missing-tests",
+                            "file": "app/users.py",
+                            "line": 4,
+                            "rationale": "No tests added for find_user_by_email.",
+                            "confidence": 0.90,
+                        }
+                    ]
+                }
+            ),
+        }
     )
-    output = proc.stdout
-    assert "Selected reviewers: docs, security, quality, tests" in output
-    assert "Findings:" in output
-    for agent in ("docs", "security", "quality", "tests"):
-        assert f"[{agent}]" in output
+    engine = LangGraphWorkflowEngine(llm_client=fake_llm)
+    result = run_demo(engine=engine)
+    assert result.changed_files == ["app/users.py"]
+    assert result.selected_reviewers == ["security", "quality", "tests"]
+    assert {f.agent for f in result.findings} == {"security", "tests"}
+    assert result.errors == []

@@ -1,10 +1,13 @@
 import asyncio
 import json
+import re
 from typing import Any
 
 import asyncpg
 
 from app.config import settings
+
+_SAFE_TERM_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 DB_UNAVAILABLE_ERRORS = (
     OSError,
@@ -161,10 +164,11 @@ async def search_code_chunks(
     *,
     limit: int = 5,
 ) -> list[dict[str, Any]]:
-    clean_terms = [term for term in terms if term and term.replace("_", "").isalnum()]
+    clean_terms = [term for term in terms if _SAFE_TERM_PATTERN.match(term)]
     if not clean_terms or limit <= 0:
         return []
     tsquery = " | ".join(clean_terms)
+    exact_pattern = rf"\y(?:{'|'.join(clean_terms)})\y"
     try:
         pool = await get_pool()
         async with pool.acquire(timeout=5) as conn:
@@ -175,6 +179,7 @@ async def search_code_chunks(
                 WHERE repo = $1
                   AND sha = $2
                   AND search_vector @@ to_tsquery('english', $3)
+                  AND (symbol_name ~ $5 OR content ~ $5)
                 ORDER BY ts_rank(search_vector, to_tsquery('english', $3)) DESC,
                          path ASC,
                          start_line ASC
@@ -184,6 +189,7 @@ async def search_code_chunks(
                 sha,
                 tsquery,
                 limit,
+                exact_pattern,
             )
             return [dict(row) for row in rows]
     except DB_UNAVAILABLE_ERRORS as exc:

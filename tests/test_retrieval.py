@@ -428,3 +428,74 @@ def test_postgres_code_chunks_migration_and_fts(monkeypatch: pytest.MonkeyPatch)
             await admin.close()
 
     asyncio.run(_run())
+
+
+def test_postgres_search_matches_exact_whole_identifiers_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dsn = os.environ.get("TEST_DATABASE_URL") or settings.database_url
+    if not dsn:
+        pytest.skip("Set TEST_DATABASE_URL or DATABASE_URL to run live PostgreSQL integration tests")
+
+    async def _run() -> None:
+        schema = f"test_exact_{uuid.uuid4().hex[:12]}"
+        admin = await asyncpg.connect(dsn=dsn, timeout=5)
+        try:
+            await admin.execute(f"CREATE SCHEMA {schema}")
+            await admin.execute(f"SET search_path TO {schema}")
+            await admin.execute(MIGRATION_003_PATH.read_text(encoding="utf-8"))
+
+            pool = await asyncpg.create_pool(
+                dsn=dsn,
+                min_size=1,
+                max_size=2,
+                timeout=5,
+                server_settings={"search_path": schema},
+            )
+            monkeypatch.setattr(db, "_pool", pool)
+            try:
+                await db.store_code_chunks(
+                    "o/r",
+                    "sha-x",
+                    [
+                        {
+                            "path": "tests/test_orchestrator.py",
+                            "symbol_name": "test_demo_review",
+                            "start_line": 1,
+                            "end_line": 5,
+                            "content": "def test_demo_review():\n    # mentions find_user_by_email only\n    pass",
+                        },
+                        {
+                            "path": "app/other.py",
+                            "symbol_name": "my_find_user",
+                            "start_line": 1,
+                            "end_line": 3,
+                            "content": "def my_find_user():\n    return None",
+                        },
+                    ],
+                )
+                no_match = await db.search_code_chunks("o/r", "sha-x", ["find_user"], limit=5)
+                assert no_match == []
+
+                await db.store_code_chunks(
+                    "o/r",
+                    "sha-x",
+                    [
+                        {
+                            "path": "tests/test_users.py",
+                            "symbol_name": "test_find_user_works",
+                            "start_line": 1,
+                            "end_line": 3,
+                            "content": "def test_find_user_works():\n    assert find_user('a@b.c') is None",
+                        },
+                    ],
+                )
+                exact_match = await db.search_code_chunks("o/r", "sha-x", ["find_user"], limit=5)
+                assert [r["path"] for r in exact_match] == ["tests/test_users.py"]
+            finally:
+                await db.close_pool()
+        finally:
+            await admin.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+            await admin.close()
+
+    asyncio.run(_run())

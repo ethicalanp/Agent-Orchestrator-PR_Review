@@ -220,6 +220,22 @@ def test_get_state_returns_checkpointed_result_and_isolates_threads() -> None:
     assert loaded_b is not None and loaded_b.selected_reviewers == ["security", "quality", "tests"]
 
 
+def test_rerun_with_same_thread_id_starts_fresh() -> None:
+    def _boom(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
+        raise RuntimeError("stub failure")
+
+    engine = LangGraphWorkflowEngine(reviewers={"security": _boom})
+    first = engine.run(_sample_job("d-rerun"), ["README.md", "app/main.py"], thread_id="same-thread")
+    second = engine.run(_sample_job("d-rerun"), ["README.md", "app/main.py"], thread_id="same-thread")
+    loaded = engine.get_state("same-thread")
+
+    assert len(first.findings) == 3
+    assert len(first.errors) == 1
+    assert len(second.findings) == 3
+    assert len(second.errors) == 1
+    assert loaded == second
+
+
 def test_demo_review_cli_prints_selected_reviewers_and_findings() -> None:
     proc = subprocess.run(
         [sys.executable, "-m", "app.demo_review"],

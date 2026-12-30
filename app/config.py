@@ -6,6 +6,7 @@ class Settings(BaseSettings):
 
     app_name: str = "agent-orchestrator"
     github_webhook_secret: str = ""
+    database_url: str = ""
 
 
 settings = Settings()

@@ -101,3 +101,90 @@ async def record_webhook_delivery(
                 return True
     except DB_UNAVAILABLE_ERRORS as exc:
         raise DatabaseUnavailableError("Database unavailable") from exc
+
+
+async def has_indexed_chunks(repo: str, sha: str) -> bool:
+    try:
+        pool = await get_pool()
+        async with pool.acquire(timeout=5) as conn:
+            exists = await conn.fetchval(
+                """
+                SELECT EXISTS (
+                    SELECT 1 FROM code_chunks
+                    WHERE repo = $1 AND sha = $2
+                )
+                """,
+                repo,
+                sha,
+            )
+            return bool(exists)
+    except DB_UNAVAILABLE_ERRORS as exc:
+        raise DatabaseUnavailableError("Database unavailable") from exc
+
+
+async def store_code_chunks(repo: str, sha: str, chunks: list[dict[str, Any]]) -> int:
+    if not chunks:
+        return 0
+    try:
+        pool = await get_pool()
+        async with pool.acquire(timeout=5) as conn:
+            async with conn.transaction():
+                records = [
+                    (
+                        repo,
+                        sha,
+                        str(chunk["path"]),
+                        str(chunk.get("symbol_name", "")),
+                        int(chunk["start_line"]),
+                        int(chunk["end_line"]),
+                        str(chunk["content"]),
+                    )
+                    for chunk in chunks
+                ]
+                await conn.executemany(
+                    """
+                    INSERT INTO code_chunks (repo, sha, path, symbol_name, start_line, end_line, content)
+                    VALUES ($1, $2, $3, $4, $5, $6, $7)
+                    ON CONFLICT (repo, sha, path, start_line, end_line) DO NOTHING
+                    """,
+                    records,
+                )
+                return len(records)
+    except DB_UNAVAILABLE_ERRORS as exc:
+        raise DatabaseUnavailableError("Database unavailable") from exc
+
+
+async def search_code_chunks(
+    repo: str,
+    sha: str,
+    terms: list[str],
+    *,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    clean_terms = [term for term in terms if term and term.replace("_", "").isalnum()]
+    if not clean_terms or limit <= 0:
+        return []
+    tsquery = " | ".join(clean_terms)
+    try:
+        pool = await get_pool()
+        async with pool.acquire(timeout=5) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT repo, sha, path, symbol_name, start_line, end_line, content
+                FROM code_chunks
+                WHERE repo = $1
+                  AND sha = $2
+                  AND search_vector @@ to_tsquery('english', $3)
+                ORDER BY ts_rank(search_vector, to_tsquery('english', $3)) DESC,
+                         path ASC,
+                         start_line ASC
+                LIMIT $4
+                """,
+                repo,
+                sha,
+                tsquery,
+                limit,
+            )
+            return [dict(row) for row in rows]
+    except DB_UNAVAILABLE_ERRORS as exc:
+        raise DatabaseUnavailableError("Database unavailable") from exc

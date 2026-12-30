@@ -89,6 +89,8 @@ def test_retries_once_on_429_or_5xx_then_succeeds(
 ) -> None:
     monkeypatch.setattr(settings, "groq_api_key", "gsk-secret")
     monkeypatch.setattr(settings, "llm_model", "test-model")
+    sleeps: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", sleeps.append)
 
     attempts = 0
 
@@ -105,6 +107,101 @@ def test_retries_once_on_429_or_5xx_then_succeeds(
     )
     assert client.complete("sys", "user") == '{"findings": []}'
     assert attempts == 2
+    if status_code == 429:
+        assert sleeps == [5.0]
+    else:
+        assert sleeps == []
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "expected_sleep"),
+    [
+        (None, 5.0),
+        ("", 5.0),
+        ("invalid", 5.0),
+        ("-3", 5.0),
+        ("7", 7.0),
+        ("2.5", 2.5),
+        ("90", 20.0),
+        ("0", 0.0),
+    ],
+)
+def test_429_respects_retry_after_header_with_cap_and_fallback(
+    retry_after: str | None,
+    expected_sleep: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "groq_api_key", "gsk-secret")
+    monkeypatch.setattr(settings, "llm_model", "test-model")
+    sleeps: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", sleeps.append)
+
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            headers = {"Retry-After": retry_after} if retry_after is not None else {}
+            return httpx.Response(429, headers=headers, text="rate limited")
+        return _ok_response('{"findings": []}')
+
+    client = GroqLLMClient(transport=httpx.MockTransport(_handler))
+    assert client.complete("sys", "user") == '{"findings": []}'
+    assert attempts == 2
+    if expected_sleep > 0:
+        assert sleeps == [expected_sleep]
+    else:
+        assert sleeps == []
+
+
+def test_429_http_date_retry_after_is_parsed_and_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
+    monkeypatch.setattr(settings, "groq_api_key", "gsk-secret")
+    monkeypatch.setattr(settings, "llm_model", "test-model")
+    sleeps: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", sleeps.append)
+
+    future_date = format_datetime(datetime.now(timezone.utc) + timedelta(seconds=120), usegmt=True)
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": future_date}, text="rate limited")
+        return _ok_response('{"findings": []}')
+
+    client = GroqLLMClient(transport=httpx.MockTransport(_handler))
+    assert client.complete("sys", "user") == '{"findings": []}'
+    assert attempts == 2
+    assert sleeps == [20.0]
+
+
+def test_retries_once_on_429_and_raises_after_second_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "groq_api_key", "gsk-secret")
+    monkeypatch.setattr(settings, "llm_model", "test-model")
+    sleeps: list[float] = []
+    monkeypatch.setattr("app.llm.time.sleep", sleeps.append)
+
+    attempts = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429, headers={"Retry-After": "12"}, text="rate limited")
+
+    client = GroqLLMClient(transport=httpx.MockTransport(_handler))
+    with pytest.raises(LLMError, match="429"):
+        client.complete("sys", "user")
+    assert attempts == 2
+    assert sleeps == [12.0]
 
 
 def test_retries_once_on_5xx_and_raises_after_second_failure(

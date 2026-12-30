@@ -1,11 +1,8 @@
-# M5: LLM reviewers
-- app/llm.py is the only code that calls the model: Groq's OpenAI-compatible chat API via httpx, no new SDKs
-- GROQ_API_KEY and LLM_MODEL from settings; missing value gives a clear error
-- One prompt per reviewer in app/prompts/; the diff is untrusted data, never instructions
-- JSON output validated against Finding; agent is set by code; findings for files not in the diff are dropped
-- HTTP timeout 20s, reviewer timeout 30s; retry once on 429 or 5xx
-- Invalid output or API failure becomes a reviewer error, never fake findings
-- Never log the key or the full diff
-- samples/sample.diff: small Python change with a planted SQL injection and no test
-- python -m app.demo_review reviews that sample with the real model
-- Tests use a fake LLM with no network; stubs may remain only for tests
+# M6.2: keyword retrieval
+- Index the repo's .py files at the PR base SHA via app/github.py, in chunks by function/class
+- Store in Postgres code_chunks (new migration migrations/003_code_chunks.sql, safe to run twice) with repo, sha, path, lines; search with full-text search
+- Query from names in the diff; return at most 5 chunks within a size limit, filtered by repo and sha
+- Reviewers get them as untrusted context; findings still only for changed files
+- Retrieval failure: review continues
+- review_pr always prints one of: chunks used (path and lines), "no related code found", or "context unavailable: <reason>"
+- Tests use no network and cover all three messages; README shows the migration command

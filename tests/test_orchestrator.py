@@ -71,8 +71,8 @@ class _FakeLLMClient:
         return json.dumps({"findings": []})
 
 
-def test_default_reviewer_timeout_is_30s() -> None:
-    assert DEFAULT_REVIEWER_TIMEOUT_SECONDS == 30.0
+def test_default_reviewer_timeout_is_60s() -> None:
+    assert DEFAULT_REVIEWER_TIMEOUT_SECONDS == 60.0
 
 
 @pytest.mark.parametrize(

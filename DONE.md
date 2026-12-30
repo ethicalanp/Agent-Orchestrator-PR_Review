@@ -8,3 +8,5 @@
 - Use asyncpg with parameterised queries
 - All M2 behaviour still holds; tests cover each line above
 - README shows the cmd command to apply the migration
+- Store `pull_request.head.sha` with each delivery and queued job; missing SHA returns 400.
+- Implement it with `migrations/002_head_sha.sql`, add tests, and update the README migration command.

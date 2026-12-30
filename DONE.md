@@ -1,8 +1,9 @@
-# M6.2: keyword retrieval
-- Index the repo's .py files at the PR base SHA via app/github.py, in chunks by function/class
-- Store in Postgres code_chunks (new migration migrations/003_code_chunks.sql, safe to run twice) with repo, sha, path, lines; search with full-text search
-- Query from names in the diff; return at most 5 chunks within a size limit, filtered by repo and sha
-- Reviewers get them as untrusted context; findings still only for changed files
-- Retrieval failure: review continues
-- review_pr always prints one of: chunks used (path and lines), "no related code found", or "context unavailable: <reason>"
-- Tests use no network and cover all three messages; README shows the migration command
+# M7.1: merge and gate
+- Finding category is one of: sql-injection, secrets, input-validation, error-handling, resource-management, missing-tests, documentation, maintainability, other
+- Aggregator merges same file + line + category (never "other"): keep all agent names, highest severity and its rationale, lowest confidence
+- Each finding gets route "escalate" or "review" with a reason
+- escalate: severity high or critical, or confidence below 0.6, or the review is partial
+- Everything else: review. No auto-posting
+- review_pr prints escalated findings first
+- Restrict tests reviewer to category missing-tests and docs reviewer to documentation (prompts + validation); drop wrong-category findings and print the dropped count
+- Tests cover every rule

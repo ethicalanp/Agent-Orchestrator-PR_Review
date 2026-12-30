@@ -14,6 +14,7 @@ from app.orchestrator import (
     Finding,
     LangGraphWorkflowEngine,
     WorkflowEngine,
+    merge_and_gate_findings,
     parse_llm_findings,
     select_reviewers,
 )
@@ -30,13 +31,21 @@ def _sample_job(delivery_id: str = "d-m4-1") -> dict[str, Any]:
     }
 
 
+_AGENT_CATEGORIES = {
+    "docs": "documentation",
+    "security": "input-validation",
+    "quality": "maintainability",
+    "tests": "missing-tests",
+}
+
+
 def _stub_reviewer(agent: str):
     def _fn(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
         return [
             Finding(
                 agent=agent,
                 severity="info",
-                category=agent,
+                category=_AGENT_CATEGORIES[agent],  # type: ignore[arg-type]
                 file=changed_files[0],
                 line=1,
                 rationale=f"stub finding from {agent}",
@@ -96,7 +105,7 @@ def test_finding_validates_required_fields_and_confidence_bounds() -> None:
     finding = Finding(
         agent="security",
         severity="high",
-        category="injection",
+        category="sql-injection",
         file="app/db.py",
         line=10,
         rationale="Use parameterised queries.",
@@ -109,7 +118,7 @@ def test_finding_validates_required_fields_and_confidence_bounds() -> None:
             Finding(
                 agent="security",
                 severity="low",
-                category="test",
+                category="other",
                 file="a.py",
                 line=1,
                 rationale="bad",
@@ -120,10 +129,21 @@ def test_finding_validates_required_fields_and_confidence_bounds() -> None:
         Finding(
             agent="quality",
             severity="low",
-            category="style",
+            category="maintainability",
             file="a.py",
             line=0,
             rationale="invalid line",
+            confidence=0.5,
+        )
+
+    with pytest.raises(ValidationError):
+        Finding(
+            agent="security",
+            severity="low",
+            category="not-a-valid-category",  # type: ignore[arg-type]
+            file="a.py",
+            line=1,
+            rationale="bad category",
             confidence=0.5,
         )
 
@@ -144,7 +164,7 @@ def test_parse_llm_findings_forces_agent_and_drops_files_not_in_diff() -> None:
                 {
                     "agent": "other",
                     "severity": "low",
-                    "category": "noise",
+                    "category": "other",
                     "file": "app/not_in_diff.py",
                     "line": 1,
                     "rationale": "Should be dropped.",
@@ -219,7 +239,7 @@ def test_engine_with_fake_llm_isolates_api_failure_and_never_fakes_findings() ->
                         },
                         {
                             "severity": "low",
-                            "category": "hallucinated",
+                            "category": "other",
                             "file": "other.py",
                             "line": 1,
                             "rationale": "Not in diff.",
@@ -260,7 +280,7 @@ def test_selected_reviewers_execute_in_parallel() -> None:
                 Finding(
                     agent=agent,
                     severity="info",
-                    category="parallel",
+                    category="other",
                     file=changed_files[0],
                     line=1,
                     rationale="ran concurrently",
@@ -332,7 +352,7 @@ def test_invalid_reviewer_output_is_isolated() -> None:
             {  # type: ignore[list-item]
                 "agent": "tests",
                 "severity": "low",
-                "category": "testing",
+                "category": "missing-tests",
                 "file": changed_files[0],
                 "line": 1,
                 "rationale": "out of bounds confidence",
@@ -425,3 +445,291 @@ def test_demo_review_uses_sample_diff_with_fake_llm() -> None:
     assert result.selected_reviewers == ["security", "quality", "tests"]
     assert {f.agent for f in result.findings} == {"security", "tests"}
     assert result.errors == []
+
+
+@pytest.mark.parametrize(
+    "category",
+    [
+        "sql-injection",
+        "secrets",
+        "input-validation",
+        "error-handling",
+        "resource-management",
+        "missing-tests",
+        "documentation",
+        "maintainability",
+        "other",
+    ],
+)
+def test_all_allowed_finding_categories_validate(category: str) -> None:
+    finding = Finding(
+        agent="security",
+        severity="low",
+        category=category,  # type: ignore[arg-type]
+        file="app/users.py",
+        line=1,
+        rationale="valid category",
+        confidence=0.8,
+    )
+    assert finding.category == category
+
+
+def test_merge_combines_same_file_line_category_and_never_merges_other() -> None:
+    raw = [
+        Finding(
+            agent="quality",
+            severity="medium",
+            category="sql-injection",
+            file="app/users.py",
+            line=5,
+            rationale="Medium rationale",
+            confidence=0.95,
+        ),
+        Finding(
+            agent="security",
+            severity="high",
+            category="sql-injection",
+            file="app/users.py",
+            line=5,
+            rationale="High severity rationale",
+            confidence=0.55,
+        ),
+        Finding(
+            agent="tests",
+            severity="low",
+            category="other",
+            file="app/users.py",
+            line=5,
+            rationale="First other finding",
+            confidence=0.8,
+        ),
+        Finding(
+            agent="quality",
+            severity="low",
+            category="other",
+            file="app/users.py",
+            line=5,
+            rationale="Second other finding",
+            confidence=0.9,
+        ),
+        Finding(
+            agent="tests",
+            severity="low",
+            category="missing-tests",
+            file="app/users.py",
+            line=6,
+            rationale="Different line stays separate",
+            confidence=0.6,
+        ),
+    ]
+    merged = merge_and_gate_findings(raw, is_partial=False)
+    assert len(merged) == 4
+
+    sql = next(f for f in merged if f.category == "sql-injection")
+    assert sql.agents == ["quality", "security"]
+    assert sql.severity == "high"
+    assert sql.rationale == "High severity rationale"
+    assert sql.confidence == 0.55
+    assert sql.route == "escalate"
+    assert "severity is high" in sql.route_reason
+    assert "confidence 0.55 below 0.6" in sql.route_reason
+
+    others = [f for f in merged if f.category == "other"]
+    assert len(others) == 2
+
+    missing_tests = next(f for f in merged if f.category == "missing-tests")
+    assert missing_tests.route == "review"
+    assert missing_tests.route_reason != ""
+
+
+def test_gating_escalates_on_high_critical_low_confidence_or_partial() -> None:
+    crit = merge_and_gate_findings(
+        [
+            Finding(
+                agent="security",
+                severity="critical",
+                category="secrets",
+                file="a.py",
+                line=1,
+                rationale="key leak",
+                confidence=0.9,
+            )
+        ]
+    )[0]
+    assert crit.route == "escalate"
+    assert "critical" in crit.route_reason
+
+    low_conf = merge_and_gate_findings(
+        [
+            Finding(
+                agent="quality",
+                severity="low",
+                category="maintainability",
+                file="a.py",
+                line=2,
+                rationale="maybe",
+                confidence=0.59,
+            )
+        ]
+    )[0]
+    assert low_conf.route == "escalate"
+    assert "0.6" in low_conf.route_reason
+
+    partial = merge_and_gate_findings(
+        [
+            Finding(
+                agent="docs",
+                severity="info",
+                category="documentation",
+                file="README.md",
+                line=1,
+                rationale="minor typo",
+                confidence=0.99,
+            )
+        ],
+        is_partial=True,
+    )[0]
+    assert partial.route == "escalate"
+    assert "partial" in partial.route_reason
+
+    normal = merge_and_gate_findings(
+        [
+            Finding(
+                agent="docs",
+                severity="medium",
+                category="documentation",
+                file="README.md",
+                line=1,
+                rationale="clarify setup",
+                confidence=0.6,
+            )
+        ],
+        is_partial=False,
+    )[0]
+    assert normal.route == "review"
+    assert normal.route_reason != ""
+
+
+def test_review_pr_prints_escalated_findings_first(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.github import PullRequestDiff
+    from app.retrieval import RetrievalResult
+    from app.review_pr import _print_report
+
+    def _reviewer_docs(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
+        return [
+            Finding(
+                agent="docs",
+                severity="low",
+                category="documentation",
+                file="README.md",
+                line=1,
+                rationale="Minor wording",
+                confidence=0.9,
+            )
+        ]
+
+    def _reviewer_security(job: dict[str, Any], changed_files: list[str]) -> list[Finding]:
+        return [
+            Finding(
+                agent="security",
+                severity="high",
+                category="sql-injection",
+                file="app/users.py",
+                line=5,
+                rationale="SQLi issue",
+                confidence=0.9,
+            )
+        ]
+
+    reviewers = _stub_reviewers()
+    reviewers["docs"] = _reviewer_docs
+    reviewers["security"] = _reviewer_security
+    engine = LangGraphWorkflowEngine(reviewers=reviewers)
+    result = engine.run(_sample_job("d-order"), ["README.md", "app/users.py"])
+    pr_diff = PullRequestDiff(repo="o/r", pr_number=1, changed_files=["README.md", "app/users.py"])
+    _print_report(pr_diff, result, RetrievalResult(status="empty"))
+
+    out = capsys.readouterr().out
+    assert out.index("[ESCALATE]") < out.index("[REVIEW]")
+    assert "SQLi issue" in out
+    assert "Minor wording" in out
+
+
+def test_tests_and_docs_drop_wrong_category_and_report_count(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from app.github import PullRequestDiff
+    from app.prompts import load_prompt
+    from app.retrieval import RetrievalResult
+    from app.review_pr import _print_report
+
+    tests_prompt = load_prompt("tests")
+    docs_prompt = load_prompt("docs")
+    assert '"category": "missing-tests"' in tests_prompt
+    assert "sql-injection" not in tests_prompt
+    assert '"category": "documentation"' in docs_prompt
+    assert "sql-injection" not in docs_prompt
+
+    fake_llm = _FakeLLMClient(
+        responses={
+            "tests reviewer": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "severity": "high",
+                            "category": "sql-injection",
+                            "file": "app/users.py",
+                            "line": 5,
+                            "rationale": "Wrong category for tests reviewer.",
+                            "confidence": 0.95,
+                        },
+                        {
+                            "severity": "medium",
+                            "category": "missing-tests",
+                            "file": "app/users.py",
+                            "line": 4,
+                            "rationale": "Missing unit test.",
+                            "confidence": 0.9,
+                        },
+                    ]
+                }
+            ),
+            "documentation reviewer": json.dumps(
+                {
+                    "findings": [
+                        {
+                            "severity": "high",
+                            "category": "sql-injection",
+                            "file": "README.md",
+                            "line": 1,
+                            "rationale": "Wrong category for docs reviewer.",
+                            "confidence": 0.95,
+                        },
+                        {
+                            "severity": "low",
+                            "category": "documentation",
+                            "file": "README.md",
+                            "line": 2,
+                            "rationale": "Clarify setup step.",
+                            "confidence": 0.85,
+                        },
+                    ]
+                }
+            ),
+        }
+    )
+    engine = LangGraphWorkflowEngine(llm_client=fake_llm)
+    result = engine.run(_sample_job("d-wrong-cat"), ["README.md", "app/users.py"])
+
+    assert result.dropped_wrong_category == 2
+    assert {(f.agent, f.category) for f in result.findings} == {
+        ("tests", "missing-tests"),
+        ("docs", "documentation"),
+    }
+
+    pr_diff = PullRequestDiff(repo="o/r", pr_number=5, changed_files=["README.md", "app/users.py"])
+    _print_report(pr_diff, result, RetrievalResult(status="empty"))
+    out = capsys.readouterr().out
+    assert "Dropped findings (wrong category): 2" in out

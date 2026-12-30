@@ -9,7 +9,7 @@ Respond with a single JSON object only (no markdown fences, no prose):
   "findings": [
     {
       "severity": "info|low|medium|high|critical",
-      "category": "short-category",
+      "category": "missing-tests",
       "file": "exact file path from changed files",
       "line": 1,
       "rationale": "concise explanation",

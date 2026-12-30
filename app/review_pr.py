@@ -76,13 +76,20 @@ def _print_report(
     else:
         print(f"context unavailable: {retrieval.reason}")
 
+    print(f"Dropped findings (wrong category): {result.dropped_wrong_category}")
     print("Findings:")
     if not result.findings:
         print("  (none)")
-    for finding in result.findings:
+    ordered_findings = sorted(
+        result.findings,
+        key=lambda f: 0 if f.route == "escalate" else 1,
+    )
+    for finding in ordered_findings:
+        agents_label = ", ".join(finding.agents) if finding.agents else finding.agent
+        reason_suffix = f" | reason: {finding.route_reason}" if finding.route_reason else ""
         print(
-            f"  - [{finding.agent}] {finding.severity} ({finding.category}) "
-            f"{finding.file}:{finding.line} confidence={finding.confidence:.2f} — {finding.rationale}"
+            f"  - [{finding.route.upper()}] [{agents_label}] {finding.severity} ({finding.category}) "
+            f"{finding.file}:{finding.line} confidence={finding.confidence:.2f}{reason_suffix} — {finding.rationale}"
         )
     if result.errors:
         print("Errors:")

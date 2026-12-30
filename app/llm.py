@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 import httpx
@@ -13,6 +16,30 @@ logger = logging.getLogger(__name__)
 GROQ_CHAT_COMPLETIONS_URL = "https://api.groq.com/openai/v1/chat/completions"
 DEFAULT_HTTP_TIMEOUT_SECONDS = 20.0
 DEFAULT_RETRY_DELAY_SECONDS = 0.5
+DEFAULT_RATE_LIMIT_FALLBACK_SECONDS = 5.0
+MAX_RATE_LIMIT_RETRY_AFTER_SECONDS = 20.0
+
+
+def parse_retry_after(header_value: str | None) -> float:
+    """Parse Retry-After (seconds or HTTP-date), capped at 20s with 5s fallback."""
+    if not header_value or not header_value.strip():
+        return DEFAULT_RATE_LIMIT_FALLBACK_SECONDS
+    raw = header_value.strip()
+    try:
+        seconds = float(raw)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw)
+        except (TypeError, ValueError, IndexError):
+            return DEFAULT_RATE_LIMIT_FALLBACK_SECONDS
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+    if not math.isfinite(seconds):
+        return DEFAULT_RATE_LIMIT_FALLBACK_SECONDS
+    if seconds < 0:
+        return DEFAULT_RATE_LIMIT_FALLBACK_SECONDS
+    return min(seconds, MAX_RATE_LIMIT_RETRY_AFTER_SECONDS)
 
 
 class LLMConfigError(RuntimeError):
@@ -95,8 +122,12 @@ class GroqLLMClient:
                         attempt + 1,
                     )
                     if attempt == 0:
-                        if self._retry_delay_seconds > 0:
-                            time.sleep(self._retry_delay_seconds)
+                        if status == 429:
+                            delay = parse_retry_after(response.headers.get("Retry-After"))
+                        else:
+                            delay = self._retry_delay_seconds
+                        if delay > 0:
+                            time.sleep(delay)
                         continue
                     raise LLMError(f"Groq API request failed with HTTP {status}")
 

@@ -8,3 +8,4 @@ Use `python -m pytest` and `python -m pip`.
 - Secrets come from .env only; never print or commit them.
 - Never weaken or delete a test to make it pass.
 - Finish with: files changed, test output, anything unverified.
+- Use Python 3.13 (3.15 DLLs are blocked on this machine).

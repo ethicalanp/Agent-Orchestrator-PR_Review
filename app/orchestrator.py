@@ -286,6 +286,7 @@ class LangGraphWorkflowEngine:
             "status": "pending",
         }
         config = {"configurable": {"thread_id": resolved_thread_id}}
+        self._checkpointer.delete_thread(resolved_thread_id)
         final_state = self._graph.invoke(initial_state, config=config)
         return _to_result(final_state)
 

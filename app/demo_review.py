@@ -1,10 +1,33 @@
 from __future__ import annotations
 
-from app.orchestrator import LangGraphWorkflowEngine, WorkflowEngine
+from pathlib import Path
+
+from app.orchestrator import LangGraphWorkflowEngine, ReviewResult, WorkflowEngine
+
+SAMPLE_DIFF_PATH = Path("samples/sample.diff")
 
 
-def main() -> None:
-    engine: WorkflowEngine = LangGraphWorkflowEngine()
+def parse_changed_files_from_diff(diff_text: str) -> list[str]:
+    files: list[str] = []
+    for line in diff_text.splitlines():
+        if line.startswith("+++ "):
+            target = line[4:].strip()
+            if target == "/dev/null":
+                continue
+            if target.startswith("b/"):
+                target = target[2:]
+            if target and target not in files:
+                files.append(target)
+    return files
+
+
+def run_demo(
+    diff_path: Path = SAMPLE_DIFF_PATH,
+    engine: WorkflowEngine | None = None,
+) -> ReviewResult:
+    diff_text = diff_path.read_text(encoding="utf-8")
+    changed_files = parse_changed_files_from_diff(diff_text)
+    active_engine: WorkflowEngine = engine if engine is not None else LangGraphWorkflowEngine()
     job = {
         "delivery_id": "demo-delivery-001",
         "event": "pull_request",
@@ -13,12 +36,11 @@ def main() -> None:
         "pr_number": 42,
         "head_sha": "abc123def456",
     }
-    changed_files = [
-        "README.md",
-        "app/webhooks.py",
-        "tests/test_webhook.py",
-    ]
-    result = engine.run(job=job, changed_files=changed_files)
+    return active_engine.run(job=job, changed_files=changed_files, diff=diff_text)
+
+
+def main() -> None:
+    result = run_demo()
 
     print(f"Status: {result.status}")
     print(f"Selected reviewers: {', '.join(result.selected_reviewers)}")

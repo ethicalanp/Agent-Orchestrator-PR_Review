@@ -1,0 +1,6 @@
+BEGIN;
+
+ALTER TABLE deliveries
+    ADD COLUMN IF NOT EXISTS head_sha TEXT;
+
+COMMIT;

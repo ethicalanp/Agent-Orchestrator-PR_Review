@@ -1,12 +1,10 @@
-# M3: database and event log
-- SQL migration in migrations/, safe to run twice
-- deliveries table: unique delivery_id (replaces in-memory dedupe)
-- agent_events table: id, created_at, delivery_id, event_type, payload jsonb
-- agent_events rejects UPDATE, DELETE and TRUNCATE
-- Each accepted webhook writes delivery + event in one transaction
-- Database down: return 503, record nothing
-- Use asyncpg with parameterised queries
-- All M2 behaviour still holds; tests cover each line above
-- README shows the cmd command to apply the migration
-- Store `pull_request.head.sha` with each delivery and queued job; missing SHA returns 400.
-- Implement it with `migrations/002_head_sha.sql`, add tests, and update the README migration command.
+# M4: orchestrator and supervisor
+- LangGraph: supervisor -> selected reviewers in parallel -> aggregator
+- Input: PR job plus a list of changed file paths
+- Supervisor uses rules, no LLM: only .md/.rst files -> docs; any other file -> security, quality, tests; mixed -> all four; empty list -> none
+- Reviewers are stubs, no network or LLM calls
+- Finding: agent, severity, category, file, line, rationale, confidence (0 to 1)
+- One reviewer failing or timing out must not stop the others; report it in the result
+- LangGraph stays behind a small WorkflowEngine interface (run, get_state), in-memory checkpoints
+- Demo: python -m app.demo_review prints selected reviewers and findings
+- Tests cover each line; earlier tests still pass

@@ -2,5 +2,6 @@ fastapi
 uvicorn
 pydantic-settings
 asyncpg
+langgraph
 pytest
 httpx

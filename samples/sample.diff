@@ -1,0 +1,16 @@
+diff --git a/app/users.py b/app/users.py
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/app/users.py
+@@ -0,0 +1,10 @@
++from typing import Any
++
++
++def find_user_by_email(conn: Any, email: str) -> dict[str, Any] | None:
++    query = f"SELECT id, email, role FROM users WHERE email = '{email}'"
++    cursor = conn.execute(query)
++    row = cursor.fetchone()
++    if row is None:
++        return None
++    return {"id": row[0], "email": row[1], "role": row[2]}

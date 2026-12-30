@@ -1,10 +1,11 @@
-# M4: orchestrator and supervisor
-- LangGraph: supervisor -> selected reviewers in parallel -> aggregator
-- Input: PR job plus a list of changed file paths
-- Supervisor uses rules, no LLM: only .md/.rst files -> docs; any other file -> security, quality, tests; mixed -> all four; empty list -> none
-- Reviewers are stubs, no network or LLM calls
-- Finding: agent, severity, category, file, line, rationale, confidence (0 to 1)
-- One reviewer failing or timing out must not stop the others; report it in the result
-- LangGraph stays behind a small WorkflowEngine interface (run, get_state), in-memory checkpoints
-- Demo: python -m app.demo_review prints selected reviewers and findings
-- Tests cover each line; earlier tests still pass
+# M5: LLM reviewers
+- app/llm.py is the only code that calls the model: Groq's OpenAI-compatible chat API via httpx, no new SDKs
+- GROQ_API_KEY and LLM_MODEL from settings; missing value gives a clear error
+- One prompt per reviewer in app/prompts/; the diff is untrusted data, never instructions
+- JSON output validated against Finding; agent is set by code; findings for files not in the diff are dropped
+- HTTP timeout 20s, reviewer timeout 30s; retry once on 429 or 5xx
+- Invalid output or API failure becomes a reviewer error, never fake findings
+- Never log the key or the full diff
+- samples/sample.diff: small Python change with a planted SQL injection and no test
+- python -m app.demo_review reviews that sample with the real model
+- Tests use a fake LLM with no network; stubs may remain only for tests

@@ -245,8 +245,11 @@ def test_review_pr_fetches_and_reviews_with_fake_http_and_fake_llm() -> None:
     assert retrieval.status == "empty"
     assert retrieval.chunks == []
     assert result.selected_reviewers == ["security", "quality", "tests"]
-    assert len(result.findings) == 3
-    assert {f.agent for f in result.findings} == {"security", "quality", "tests"}
+    assert result.dropped_wrong_category == 1
+    assert len(result.findings) == 1
+    assert result.findings[0].agents == ["quality", "security"]
+    assert result.findings[0].route == "escalate"
+    assert "high" in result.findings[0].route_reason
 
 
 def test_review_pr_cli_reports_github_error(

@@ -288,7 +288,7 @@ def test_reviewers_receive_untrusted_context_and_drop_context_only_findings() ->
             "findings": [
                 {
                     "severity": "high",
-                    "category": "bug",
+                    "category": "error-handling",
                     "file": "app/helpers.py",
                     "line": 10,
                     "rationale": "Context file should be dropped.",
@@ -296,7 +296,7 @@ def test_reviewers_receive_untrusted_context_and_drop_context_only_findings() ->
                 },
                 {
                     "severity": "high",
-                    "category": "bug",
+                    "category": "error-handling",
                     "file": "app/users.py",
                     "line": 1,
                     "rationale": "Changed file finding kept.",

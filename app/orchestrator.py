@@ -19,16 +19,46 @@ from app.prompts import load_prompt
 DOC_EXTENSIONS = frozenset({".md", ".rst"})
 REVIEWER_NAMES = ("docs", "security", "quality", "tests")
 DEFAULT_REVIEWER_TIMEOUT_SECONDS = 60.0
+ESCALATION_CONFIDENCE_THRESHOLD = 0.6
+AGENT_ALLOWED_CATEGORIES: dict[str, frozenset[str]] = {
+    "tests": frozenset({"missing-tests"}),
+    "docs": frozenset({"documentation"}),
+}
+
+FindingCategory = Literal[
+    "sql-injection",
+    "secrets",
+    "input-validation",
+    "error-handling",
+    "resource-management",
+    "missing-tests",
+    "documentation",
+    "maintainability",
+    "other",
+]
+FindingSeverity = Literal["info", "low", "medium", "high", "critical"]
+FindingRoute = Literal["escalate", "review"]
+
+SEVERITY_RANK: dict[str, int] = {
+    "info": 0,
+    "low": 1,
+    "medium": 2,
+    "high": 3,
+    "critical": 4,
+}
 
 
 class Finding(BaseModel):
     agent: str
-    severity: Literal["info", "low", "medium", "high", "critical"]
-    category: str
+    severity: FindingSeverity
+    category: FindingCategory
     file: str
     line: int = Field(ge=1)
     rationale: str
     confidence: float = Field(ge=0.0, le=1.0, allow_inf_nan=False)
+    agents: list[str] = Field(default_factory=list)
+    route: FindingRoute = "review"
+    route_reason: str = ""
 
 
 class ReviewerError(BaseModel):
@@ -45,6 +75,7 @@ class ReviewResult(BaseModel):
     findings: list[Finding]
     errors: list[ReviewerError]
     status: Literal["completed", "partial"]
+    dropped_wrong_category: int = 0
 
 
 ReviewerFn = Callable[[dict[str, Any], list[str]], list[Finding]]
@@ -72,7 +103,9 @@ class _ReviewState(TypedDict):
     context_chunks: list[dict[str, Any]]
     selected_reviewers: list[str]
     findings: Annotated[list[dict[str, Any]], operator.add]
+    aggregated_findings: list[dict[str, Any]]
     errors: Annotated[list[dict[str, Any]], operator.add]
+    dropped_wrong_category: Annotated[int, operator.add]
     status: str
 
 
@@ -132,12 +165,12 @@ def build_user_prompt(
     return prompt
 
 
-def parse_llm_findings(
+def parse_llm_findings_with_stats(
     raw_text: str,
     agent: str,
     changed_files: Sequence[str],
-) -> list[Finding]:
-    """Parse and validate LLM JSON output, forcing agent and dropping out-of-diff files."""
+) -> tuple[list[Finding], int]:
+    """Parse and validate LLM JSON output, dropping out-of-diff and wrong-category findings."""
     data = json.loads(raw_text)
     if not isinstance(data, dict):
         raise ValueError("LLM output must be a JSON object")
@@ -147,7 +180,9 @@ def parse_llm_findings(
         raise ValueError("LLM output must contain a 'findings' list")
 
     allowed_files = {_normalize_path(path) for path in changed_files if path and path.strip()}
+    allowed_categories = AGENT_ALLOWED_CATEGORIES.get(agent)
     validated: list[Finding] = []
+    dropped_wrong_category = 0
     for item in raw_findings:
         if not isinstance(item, dict):
             raise ValueError("Each finding must be a JSON object")
@@ -157,8 +192,21 @@ def parse_llm_findings(
         finding = Finding.model_validate(normalized_item)
         if finding.file not in allowed_files:
             continue
+        if allowed_categories is not None and finding.category not in allowed_categories:
+            dropped_wrong_category += 1
+            continue
         validated.append(finding)
-    return validated
+    return validated, dropped_wrong_category
+
+
+def parse_llm_findings(
+    raw_text: str,
+    agent: str,
+    changed_files: Sequence[str],
+) -> list[Finding]:
+    """Parse and validate LLM JSON output, forcing agent and dropping out-of-diff files."""
+    findings, _ = parse_llm_findings_with_stats(raw_text, agent, changed_files)
+    return findings
 
 
 def build_llm_reviewers(llm_client: LLMClient | None = None) -> dict[str, ReviewerFn]:
@@ -172,7 +220,15 @@ def build_llm_reviewers(llm_client: LLMClient | None = None) -> dict[str, Review
             context_chunks = job.get("context_chunks") or ()
             user_prompt = build_user_prompt(changed_files, diff, context_chunks=context_chunks)
             raw_text = client.complete(system_prompt=system_prompt, user_prompt=user_prompt)
-            return parse_llm_findings(raw_text=raw_text, agent=name, changed_files=changed_files)
+            findings, dropped = parse_llm_findings_with_stats(
+                raw_text=raw_text,
+                agent=name,
+                changed_files=changed_files,
+            )
+            stats = job.get("_stats")
+            if isinstance(stats, dict):
+                stats["dropped_wrong_category"] = stats.get("dropped_wrong_category", 0) + dropped
+            return findings
 
         return _review
 
@@ -212,10 +268,87 @@ def _run_reviewer_isolated(
     return validated, []
 
 
+def _gate_finding(finding: Finding, *, is_partial: bool) -> Finding:
+    reasons: list[str] = []
+    if finding.severity in ("high", "critical"):
+        reasons.append(f"severity is {finding.severity}")
+    if finding.confidence < ESCALATION_CONFIDENCE_THRESHOLD:
+        reasons.append(f"confidence {finding.confidence:.2f} below {ESCALATION_CONFIDENCE_THRESHOLD:.1f}")
+    if is_partial:
+        reasons.append("review is partial")
+
+    if reasons:
+        return finding.model_copy(update={"route": "escalate", "route_reason": "; ".join(reasons)})
+    return finding.model_copy(
+        update={
+            "route": "review",
+            "route_reason": "severity below high, confidence >= 0.6, and review complete",
+        }
+    )
+
+
+def merge_and_gate_findings(
+    raw_findings: Sequence[Finding | Mapping[str, Any]],
+    *,
+    is_partial: bool = False,
+) -> list[Finding]:
+    """Merge duplicate findings (file + line + category, never 'other') and apply routing gate."""
+    parsed = [
+        item if isinstance(item, Finding) else Finding.model_validate(item)
+        for item in raw_findings
+    ]
+    groups: dict[tuple[str, int, str], list[Finding]] = {}
+    ungrouped: list[Finding] = []
+
+    for finding in parsed:
+        normalized_file = _normalize_path(finding.file)
+        if normalized_file != finding.file:
+            finding = finding.model_copy(update={"file": normalized_file})
+        if finding.category == "other":
+            ungrouped.append(finding)
+            continue
+        key = (finding.file, finding.line, finding.category)
+        groups.setdefault(key, []).append(finding)
+
+    merged: list[Finding] = []
+    for group in groups.values():
+        winner = max(group, key=lambda f: SEVERITY_RANK[f.severity])
+        all_agents = sorted(
+            {name for item in group for name in (item.agents if item.agents else [item.agent])}
+        )
+        lowest_confidence = min(item.confidence for item in group)
+        combined = winner.model_copy(
+            update={
+                "agents": all_agents,
+                "confidence": lowest_confidence,
+            }
+        )
+        merged.append(_gate_finding(combined, is_partial=is_partial))
+
+    for item in ungrouped:
+        all_agents = sorted(set(item.agents if item.agents else [item.agent]))
+        merged.append(_gate_finding(item.model_copy(update={"agents": all_agents}), is_partial=is_partial))
+
+    merged.sort(
+        key=lambda f: (
+            0 if f.route == "escalate" else 1,
+            -SEVERITY_RANK[f.severity],
+            f.file,
+            f.line,
+            f.category,
+        )
+    )
+    return merged
+
+
 def _to_result(values: Mapping[str, Any]) -> ReviewResult:
-    findings = [Finding.model_validate(item) for item in values.get("findings", [])]
     errors = [ReviewerError.model_validate(item) for item in values.get("errors", [])]
     status: Literal["completed", "partial"] = "partial" if errors else "completed"
+    source_findings = values.get("aggregated_findings")
+    if source_findings is not None:
+        findings = [Finding.model_validate(item) for item in source_findings]
+    else:
+        findings = merge_and_gate_findings(values.get("findings", []), is_partial=bool(errors))
     return ReviewResult(
         thread_id=str(values["thread_id"]),
         job=dict(values["job"]),
@@ -224,6 +357,7 @@ def _to_result(values: Mapping[str, Any]) -> ReviewResult:
         findings=findings,
         errors=errors,
         status=status,
+        dropped_wrong_category=int(values.get("dropped_wrong_category", 0)),
     )
 
 
@@ -260,7 +394,9 @@ class LangGraphWorkflowEngine:
 
         def make_reviewer_node(name: str, fn: ReviewerFn) -> Callable[[_ReviewState], dict[str, Any]]:
             def _node(state: _ReviewState) -> dict[str, Any]:
+                stats = {"dropped_wrong_category": 0}
                 reviewer_job = dict(state["job"])
+                reviewer_job["_stats"] = stats
                 if state["diff"]:
                     reviewer_job["diff"] = state["diff"]
                 if state["context_chunks"]:
@@ -272,12 +408,21 @@ class LangGraphWorkflowEngine:
                     changed_files=state["changed_files"],
                     timeout_seconds=self._timeout_seconds,
                 )
-                return {"findings": findings, "errors": errors}
+                return {
+                    "findings": findings,
+                    "errors": errors,
+                    "dropped_wrong_category": stats["dropped_wrong_category"],
+                }
 
             return _node
 
         def aggregator(state: _ReviewState) -> dict[str, Any]:
-            return {"status": "partial" if state.get("errors") else "completed"}
+            is_partial = bool(state.get("errors"))
+            aggregated = merge_and_gate_findings(state.get("findings", []), is_partial=is_partial)
+            return {
+                "aggregated_findings": [f.model_dump() for f in aggregated],
+                "status": "partial" if is_partial else "completed",
+            }
 
         builder.add_node("supervisor", supervisor)
         builder.add_edge(START, "supervisor")
@@ -310,7 +455,9 @@ class LangGraphWorkflowEngine:
             "context_chunks": [dict(chunk) for chunk in context_chunks],
             "selected_reviewers": [],
             "findings": [],
+            "aggregated_findings": [],
             "errors": [],
+            "dropped_wrong_category": 0,
             "status": "pending",
         }
         config = {"configurable": {"thread_id": resolved_thread_id}}

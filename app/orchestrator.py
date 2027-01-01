@@ -165,6 +165,12 @@ def build_user_prompt(
     return prompt
 
 
+def _cap_severity(finding: Finding) -> Finding:
+    if finding.category == "missing-tests" and SEVERITY_RANK[finding.severity] > SEVERITY_RANK["medium"]:
+        return finding.model_copy(update={"severity": "medium"})
+    return finding
+
+
 def parse_llm_findings_with_stats(
     raw_text: str,
     agent: str,
@@ -195,7 +201,7 @@ def parse_llm_findings_with_stats(
         if allowed_categories is not None and finding.category not in allowed_categories:
             dropped_wrong_category += 1
             continue
-        validated.append(finding)
+        validated.append(_cap_severity(finding))
     return validated, dropped_wrong_category
 
 
@@ -294,7 +300,7 @@ def merge_and_gate_findings(
 ) -> list[Finding]:
     """Merge duplicate findings (file + line + category, never 'other') and apply routing gate."""
     parsed = [
-        item if isinstance(item, Finding) else Finding.model_validate(item)
+        _cap_severity(item if isinstance(item, Finding) else Finding.model_validate(item))
         for item in raw_findings
     ]
     groups: dict[tuple[str, int, str], list[Finding]] = {}

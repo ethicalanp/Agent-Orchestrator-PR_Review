@@ -733,3 +733,47 @@ def test_tests_and_docs_drop_wrong_category_and_report_count(
     _print_report(pr_diff, result, RetrievalResult(status="empty"))
     out = capsys.readouterr().out
     assert "Dropped findings (wrong category): 2" in out
+
+
+@pytest.mark.parametrize("raw_severity", ["high", "critical"])
+def test_missing_tests_severity_capped_at_medium(raw_severity: str) -> None:
+    from app.prompts import load_prompt
+
+    tests_prompt = load_prompt("tests")
+    assert '"severity": "info|low|medium"' in tests_prompt
+    assert "critical" not in tests_prompt
+
+    raw = json.dumps(
+        {
+            "findings": [
+                {
+                    "severity": raw_severity,
+                    "category": "missing-tests",
+                    "file": "app/users.py",
+                    "line": 4,
+                    "rationale": "Missing unit test.",
+                    "confidence": 0.9,
+                }
+            ]
+        }
+    )
+    parsed = parse_llm_findings(raw, agent="tests", changed_files=["app/users.py"])
+    assert len(parsed) == 1
+    assert parsed[0].severity == "medium"
+
+    gated = merge_and_gate_findings(
+        [
+            Finding(
+                agent="tests",
+                severity=raw_severity,  # type: ignore[arg-type]
+                category="missing-tests",
+                file="app/users.py",
+                line=4,
+                rationale="Missing unit test.",
+                confidence=0.9,
+            )
+        ],
+        is_partial=False,
+    )
+    assert gated[0].severity == "medium"
+    assert gated[0].route == "review"

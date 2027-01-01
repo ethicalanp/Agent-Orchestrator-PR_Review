@@ -2,10 +2,17 @@ from __future__ import annotations
 
 import argparse
 import sys
+from typing import Any
 
+from app import db
+from app.approve import PostgresReviewStore, ReviewStore
 from app.github import GitHubClient, GitHubError, PullRequestDiff
 from app.orchestrator import LangGraphWorkflowEngine, ReviewResult, WorkflowEngine
 from app.retrieval import CodeChunkStore, RetrievalResult, retrieve_related_context
+
+
+def _make_cli_delivery_id(repo: str, pr_number: int, head_sha: str) -> str:
+    return f"cli:{repo}#{pr_number}@{head_sha}"
 
 
 def review_pr(
@@ -15,25 +22,40 @@ def review_pr(
     github_client: GitHubClient | None = None,
     engine: WorkflowEngine | None = None,
     chunk_store: CodeChunkStore | None = None,
+    review_store: ReviewStore | None = None,
 ) -> tuple[PullRequestDiff, ReviewResult, RetrievalResult]:
     client = github_client if github_client is not None else GitHubClient()
     pr_diff = client.fetch_pr_diff(repo, pr_number)
+
+    base_sha: str | None = None
+    head_sha = ""
+    try:
+        base_sha, head_sha = client.fetch_pr_shas(pr_diff.repo, pr_diff.pr_number)
+    except GitHubError:
+        pass
+
     retrieval = retrieve_related_context(
         pr_diff.repo,
         pr_diff.pr_number,
         pr_diff.diff,
         github_client=client,
         store=chunk_store,
+        base_sha=base_sha,
     )
     context_chunks = [chunk.model_dump() for chunk in retrieval.chunks]
     active_engine: WorkflowEngine = engine if engine is not None else LangGraphWorkflowEngine()
+    delivery_id = (
+        _make_cli_delivery_id(pr_diff.repo, pr_diff.pr_number, head_sha)
+        if head_sha
+        else f"cli:{pr_diff.repo}#{pr_diff.pr_number}"
+    )
     job = {
-        "delivery_id": f"cli-{pr_diff.repo}-{pr_diff.pr_number}",
+        "delivery_id": delivery_id,
         "event": "pull_request",
         "action": "cli_review",
         "repo": pr_diff.repo,
         "pr_number": pr_diff.pr_number,
-        "head_sha": "",
+        "head_sha": head_sha,
     }
     result = active_engine.run(
         job=job,
@@ -41,6 +63,25 @@ def review_pr(
         diff=pr_diff.diff,
         context_chunks=context_chunks,
     )
+
+    if head_sha:
+        active_store: ReviewStore = review_store if review_store is not None else PostgresReviewStore()
+        try:
+            saved = active_store.save_review(
+                repo=pr_diff.repo,
+                pr_number=pr_diff.pr_number,
+                head_sha=head_sha,
+                delivery_id=delivery_id,
+                status=result.status,
+                selected_reviewers=result.selected_reviewers,
+                errors=[e.model_dump() for e in result.errors],
+                dropped_wrong_category=result.dropped_wrong_category,
+                findings=[f.model_dump() for f in result.findings],
+            )
+            result.job["saved_review"] = saved
+        except (db.DatabaseUnavailableError, db.DecisionConflictError) as exc:
+            result.job["save_error"] = str(exc)
+
     return pr_diff, result, retrieval
 
 
@@ -61,6 +102,21 @@ def _print_report(
 ) -> None:
     print(f"PR: {pr_diff.repo}#{pr_diff.pr_number}")
     print(f"Status: {result.status}")
+    if result.status == "partial":
+        print("PARTIAL REVIEW: one or more reviewers failed; this review may be re-run.")
+
+    saved: dict[str, Any] | None = result.job.get("saved_review")
+    if saved is not None:
+        note = ""
+        if saved.get("reused"):
+            note = " (existing completed review; not overwritten)"
+        elif saved.get("rerun"):
+            note = " (re-ran partial review)"
+        print(f"Review ID: {saved['review_id']}{note}")
+        print(f"Approve: python -m app.approve {saved['review_id']}")
+    elif result.job.get("save_error"):
+        print(f"Review not saved: {result.job['save_error']}")
+
     print(f"Selected reviewers: {', '.join(result.selected_reviewers) or 'none'}")
     if pr_diff.skipped_files:
         print(f"Skipped files (binary/missing patch): {', '.join(pr_diff.skipped_files)}")

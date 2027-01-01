@@ -298,6 +298,22 @@ class GitHubClient:
             except ValueError as exc:
                 raise GitHubError("GitHub API returned invalid JSON") from exc
 
+    def fetch_pr_shas(self, repo: str, pr_number: int) -> tuple[str, str]:
+        clean_repo, clean_number = validate_repo_and_number(repo, pr_number)
+        url = f"{GITHUB_API_BASE}/repos/{clean_repo}/pulls/{clean_number}"
+        payload = self._get_json(url, clean_repo, clean_number)
+        if not isinstance(payload, dict):
+            raise GitHubError("GitHub API returned unexpected pull request payload")
+        base = payload.get("base")
+        head = payload.get("head")
+        base_sha = base.get("sha") if isinstance(base, dict) else None
+        head_sha = head.get("sha") if isinstance(head, dict) else None
+        if not isinstance(base_sha, str) or not base_sha.strip():
+            raise GitHubError("GitHub PR payload is missing base.sha")
+        if not isinstance(head_sha, str) or not head_sha.strip():
+            raise GitHubError("GitHub PR payload is missing head.sha")
+        return base_sha.strip(), head_sha.strip()
+
     def fetch_pr_base_sha(self, repo: str, pr_number: int) -> str:
         clean_repo, clean_number = validate_repo_and_number(repo, pr_number)
         url = f"{GITHUB_API_BASE}/repos/{clean_repo}/pulls/{clean_number}"
